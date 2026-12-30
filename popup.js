@@ -87,6 +87,7 @@ function setStatus(text, kind = '', announce = true) {
   $('fromBox').hidden = pickSrc;
   $('src').addEventListener('change', async () => {
     state = await send('source', { lang: $('src').value });
+    if (await checkDownload() && state && state.mode !== 'off') state = await send('stop');
     render(state);
   });
 
@@ -108,8 +109,8 @@ function setStatus(text, kind = '', announce = true) {
 
     const total = st.done + st.pending;
     if (st.error) setStatus(st.error, 'error');
-    else if (st.analyzing) setStatus(aitT('analyzing'), '', false);
-    else if (st.mode !== 'off' && st.pending) {
+    else if (st.mode === 'translated' && st.analyzing) setStatus(aitT('analyzing'), '', false);
+    else if (st.mode === 'translated' && st.pending) {
       bar.hidden = false;
       bar.max = total;
       bar.value = st.done;
@@ -140,7 +141,7 @@ function setStatus(text, kind = '', announce = true) {
     dlOpts = null;
     if (aitProviderType(settings) !== 'chrome') return false;
     const dst = aitLangCode(settings.targetLang);
-    const src = String(state?.lang || 'en').toLowerCase().split('-')[0];
+    const src = aitLangCode(state?.src) || String(state?.lang || 'en').toLowerCase().split('-')[0];
     if (!dst || src === dst) return false;
     const a = await aitTranslatorAvailability(src, dst).catch(() => 'missing');
     if (a !== 'downloadable' && a !== 'downloading') return false;
@@ -161,7 +162,7 @@ function setStatus(text, kind = '', announce = true) {
         $('dlText').textContent = aitT('downloadingPct', name, pct);
       }, () => { $('dlText').textContent = aitT('installing', name); });
       $('dl').hidden = true;
-      state = await send('restart');
+      state = await send('restart', { targetLang: settings.targetLang });
       render(state);
     } catch (e) {
       $('dlText').className = 'estado estado--error';
@@ -175,10 +176,19 @@ function setStatus(text, kind = '', announce = true) {
   // Las últimas traducciones de la tarjeta de la selección (las anota el background).
   let recent = (await chrome.storage.local.get('history')).history || [];
   let shown = [];
-  async function saveRecent() {
-    await chrome.storage.local.set({ history: recent });
+  const sameRecent = (a) => (b) => a.o === b.o && a.lang === b.lang;
+  async function changeRecent(change) {
+    recent = await aitUpdateRecent(change);
     renderRecent();
   }
+  // Una traducción que termina con el popup abierto.
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== 'local' || !changes.history) return;
+    const next = changes.history.newValue || [];
+    if (JSON.stringify(next) === JSON.stringify(recent)) return;
+    recent = next;
+    renderRecent();
+  });
   function renderRecent() {
     const words = $('recentSearch').value.toLowerCase().split(/\s+/).filter(Boolean);
     // Fijadas arriba; sort es estable, así que cada grupo sigue del más nuevo al más viejo.
@@ -214,10 +224,9 @@ function setStatus(text, kind = '', announce = true) {
       fav.setAttribute('aria-label', aitT('recentFav'));
       fav.title = aitT('recentFav');
       fav.addEventListener('click', async () => {
-        h.fav = !h.fav;
-        await saveRecent();
+        await changeRecent((list) => list.map((x) => (sameRecent(h)(x) ? { ...x, fav: !h.fav } : x)));
         // La lista se rearmó y el ítem cambió de lugar: el foco sigue a su chincheta.
-        $('recentList').children[shown.indexOf(h)]?.querySelector('.reciente__fav').focus();
+        $('recentList').children[shown.findIndex(sameRecent(h))]?.querySelector('.reciente__fav').focus();
       });
       const del = document.createElement('button');
       del.type = 'button';
@@ -226,9 +235,8 @@ function setStatus(text, kind = '', announce = true) {
       del.setAttribute('aria-label', aitT('recentDelete'));
       del.title = aitT('recentDelete');
       del.addEventListener('click', async () => {
-        recent = recent.filter((x) => x !== h);
-        await saveRecent();
-        if (recent.length) $('recentSearch').focus();
+        await changeRecent((list) => list.filter((x) => !sameRecent(h)(x)));
+        $(recent.length ? 'recentSearch' : 'keepRecent').focus();
       });
       acts.append(copy, fav, del);
       li.append(tr, acts, or);
@@ -268,9 +276,9 @@ function setStatus(text, kind = '', announce = true) {
     renderRecent();
   });
   $('recentClear').addEventListener('click', async () => {
-    recent = [];
     $('recentSearch').value = '';
-    await saveRecent();
+    await changeRecent(() => []);
+    $('keepRecent').focus();
   });
   renderRecent();
 
@@ -292,7 +300,7 @@ function setStatus(text, kind = '', announce = true) {
       return;
     }
     if (state && state.mode !== 'off') {
-      state = await send('restart');
+      state = await send('restart', { targetLang: settings.targetLang });
       render(state);
     }
   });
@@ -308,10 +316,8 @@ function setStatus(text, kind = '', announce = true) {
   });
 
   $('always').addEventListener('change', async () => {
-    const list = new Set(settings.alwaysSites || []);
-    if ($('always').checked) list.add(host);
-    else list.delete(host);
-    settings = await aitSaveSettings({ alwaysSites: [...list] });
+    const on = $('always').checked;
+    settings = await aitSaveSettings((s) => ({ alwaysSites: [...(s.alwaysSites || []).filter((h) => aitHost(h) !== host), ...(on ? [host] : [])] }));
     if ($('always').checked && (!state || state.mode === 'off')) {
       state = await send('translate');
       render(state);

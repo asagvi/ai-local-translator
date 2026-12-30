@@ -140,7 +140,9 @@ function applyPresetHints() {
 
 // Pide al proveedor los modelos de la cuenta: el usuario no tiene por qué saber cómo se llaman.
 let modelsReq = 0;
-async function loadModels() {
+let modelsJob = null;
+const loadModels = () => (modelsJob = fetchModels());
+async function fetchModels() {
   const id = apiId();
   const p = AIT_PROVIDERS[id] || AIT_PROVIDERS.custom;
   const pick = $('modelPick');
@@ -286,7 +288,7 @@ function togglePicker(open) {
   $('modelSearch').value = '';
   filterModels();
   const selected = modelRows().find((li) => li.dataset.value === $('model').value);
-  if (selected) setActive(selected);
+  if (selected && !selected.hidden) setActive(selected);
   focusTarget().focus();
 }
 
@@ -319,7 +321,7 @@ function showService(id) {
 }
 
 function readForm() {
-  const lines = (t) => t.split('\n').map((s) => s.trim().replace(/^https?:\/\//, '').replace(/\/.*$/, '')).filter(Boolean);
+  const lines = (t) => t.split('\n').filter((s) => s.trim()).map(aitHost);
   return {
     provider: provider(),
     services: serviceDraft(),
@@ -352,12 +354,45 @@ function refreshDirty() {
 }
 async function save() {
   const form = readForm();
-  const langChanged = form.uiEnglish !== JSON.parse(saved).uiEnglish;
-  await aitSaveSettings(form);
+  const before = JSON.parse(saved);
+  const langChanged = form.uiEnglish !== before.uiEnglish;
+  // Solo lo que se cambió acá: el resto puede haberlo cambiado el popup.
+  await aitSaveSettings(Object.fromEntries(Object.entries(form).filter(([k, v]) => JSON.stringify(v) !== JSON.stringify(before[k]))));
   draft = form.services;
   saved = JSON.stringify(form);
+  // Lo guardado puede no ser lo escrito (un número fuera de rango).
+  for (const f of ['maxChars', 'concurrency']) $(f).value = form[f];
   if (langChanged) location.reload();
   else setStatus($('msg'), aitT('savedMsg'), 'ok');
+}
+
+function showTarget(lang) {
+  const known = AIT_LANGUAGES.includes(lang);
+  $('langPick').value = known ? lang : OTHER_LANG;
+  $('targetLang').value = lang;
+  $('targetLang').hidden = known;
+}
+
+// Con Opciones abierta, lo que cambia el popup se ve acá, salvo en lo que se está editando.
+async function syncStored() {
+  const s = await aitGetSettings();
+  const base = JSON.parse(saved);
+  const form = readForm();
+  const fill = {
+    targetLang: showTarget,
+    alwaysSites: (v) => { $('alwaysSites').value = v.join('\n'); },
+    ...Object.fromEntries(['bilingual', 'articleOnly', 'keepRecent'].map((c) => [c, (v) => { $(c).checked = v; }])),
+  };
+  for (const [k, show] of Object.entries(fill)) {
+    if (JSON.stringify(s[k]) === JSON.stringify(base[k])) continue;
+    if (JSON.stringify(form[k]) === JSON.stringify(base[k])) {
+      show(s[k]);
+      if (k === 'targetLang') { localCheck(false); langStatus(); }
+    }
+    base[k] = s[k];
+  }
+  saved = JSON.stringify(base);
+  refreshDirty();
 }
 
 // Proveedores que corren en Chrome: cómo comprobarlos y descargarlos desde Opciones.
@@ -381,7 +416,9 @@ const NANO = {
   error: aitNanoError,
 };
 
+let localReq = 0;
 async function localCheck(download) {
+  const req = ++localReq;
   const kind = LOCAL[aitProviderType({ provider: provider() })];
   if (!kind) return;
   if (!download) nanoCheck(false);
@@ -398,7 +435,9 @@ async function localCheck(download) {
   let a;
   try {
     a = await kind.availability(opts);
+    if (req !== localReq) return; // ya se eligió otro idioma
   } catch (e) {
+    if (req !== localReq) return;
     setStatus(status, kind.error(e), 'error');
     return;
   }
@@ -443,11 +482,14 @@ async function localDownload(kind, el, opts) {
 }
 
 // Con el Traductor, Nano solo aparece si falta descargarlo y sirve para el idioma de destino.
+let nanoReq = 0;
 async function nanoCheck(download) {
+  const req = ++nanoReq;
   const out = aitLangCode($('targetLang').value);
   const opts = NANO.opts(out);
   const a = provider() === 'chrome' && AIT_NANO_LANGS.includes(out)
     ? await aitNanoAvailability(opts).catch(() => 'missing') : 'missing';
+  if (req !== nanoReq) return;
   $('nanoRow').hidden = !['downloadable', 'downloading'].includes(a);
   if ($('nanoRow').hidden) return;
   setStatus($('nanoStatus'), aitT(a === 'downloading' ? 'nanoDownloading' : 'nanoDl'), 'aviso');
@@ -521,9 +563,7 @@ function setupTheme() {
   for (const f of FIELDS) $(f).value = s[f] ?? '';
   for (const c of CHECKS) $(c).checked = !!s[c];
   draft = s.services;
-  const known = AIT_LANGUAGES.includes(s.targetLang);
-  $('langPick').value = known ? s.targetLang : OTHER_LANG;
-  $('targetLang').hidden = known;
+  showTarget(s.targetLang);
   $('alwaysSites').value = (s.alwaysSites || []).join('\n');
   $('neverSites').value = (s.neverSites || []).join('\n');
   saved = JSON.stringify(readForm());
@@ -546,6 +586,7 @@ function setupTheme() {
   });
   $('form').addEventListener('input', refreshDirty);
   $('form').addEventListener('change', refreshDirty);
+  chrome.storage.onChanged.addListener((changes, area) => { if (area === 'local' && changes.settings) syncStored(); });
   window.addEventListener('beforeunload', (e) => { if (isDirty()) e.preventDefault(); });
 
   $('form').addEventListener('submit', (e) => {
@@ -556,7 +597,10 @@ function setupTheme() {
   $('localBtn').addEventListener('click', () => localCheck(true));
   $('nanoBtn').addEventListener('click', () => nanoCheck(true));
   $('apiKey').addEventListener('change', loadModels);
-  $('baseUrl').addEventListener('change', loadModels);
+  $('baseUrl').addEventListener('change', () => {
+    $('baseUrl').value = aitServerUrl($('baseUrl').value);
+    loadModels();
+  });
   $('modelBtn').addEventListener('click', () => togglePicker($('modelPanel').hidden));
   $('modelBtn').addEventListener('keydown', (e) => {
     if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
@@ -588,8 +632,8 @@ function setupTheme() {
       $('modelSearch').focus();
     });
   }
-  // Con el clic en la lista el foco se queda en el buscador: si no, contaría como salir del selector.
-  $('modelList').addEventListener('mousedown', (e) => e.preventDefault());
+  // Un clic en la lista o en el contador deja el foco en el buscador: si no, contaría como salir del selector.
+  $('modelPanel').addEventListener('mousedown', (e) => { if (!e.target.closest('input, button')) e.preventDefault(); });
   $('modelList').addEventListener('click', (e) => {
     const li = e.target.closest('.selector__opcion');
     if (li) chooseModel(li);
@@ -623,12 +667,14 @@ function setupTheme() {
     $('showKey').textContent = aitT(k.type === 'password' ? 'show' : 'hide');
   });
 
+  // Prueba lo que está en el formulario, sin guardarlo.
   $('testBtn').addEventListener('click', async () => {
-    await save();
     $('testBtn').disabled = true;
     $('test').hidden = true;
     setStatus($('testStatus'), aitT('testing'));
-    const r = await chrome.runtime.sendMessage({ type: 'test' }).catch((e) => ({ ok: false, error: e.message }));
+    // Recién escrita la key o la dirección, el modelo todavía se está eligiendo.
+    await modelsJob;
+    const r = await chrome.runtime.sendMessage({ type: 'test', settings: readForm() }).catch((e) => ({ ok: false, error: e.message }));
     $('testBtn').disabled = false;
     const out = $('test');
     out.replaceChildren();

@@ -259,11 +259,11 @@ function aitLangLabel(name, ui = AIT_UI_LANG) {
   }
 }
 
-// Nombre de la lista que corresponde al idioma del navegador; English si no está.
-function aitUiTarget(ui = AIT_BROWSER_LANG) {
+// Nombre de la lista que corresponde al idioma del navegador; English (u `other`) si no está.
+function aitUiTarget(ui = AIT_BROWSER_LANG, other = 'English') {
   const lc = ui.toLowerCase();
   const special = { 'pt-pt': 'Português (Portugal)', 'zh-tw': '中文 (繁體)', 'zh-hk': '中文 (繁體)' };
-  return special[lc] || AIT_LANGS.find(([, c]) => c === lc.split('-')[0])?.[0] || 'English';
+  return special[lc] || AIT_LANGS.find(([, c]) => c === lc.split('-')[0])?.[0] || other;
 }
 
 // Página de donaciones (Ko-fi, PayPal…). Vacía, el enlace "Invítame un café" no se muestra.
@@ -331,9 +331,15 @@ async function aitGetSettings() {
   return aitResolveSettings(settings);
 }
 
-async function aitSaveSettings(patch) {
+// Leer, cambiar y guardar es un solo paso en toda la extensión: si no, dos cambios a la vez (popup y Opciones) se pisan.
+// patch puede ser una función que recibe lo guardado.
+function aitSaveSettings(patch) {
+  return navigator.locks.request('ait-settings', () => saveSettings(patch));
+}
+
+async function saveSettings(patch) {
   const current = await aitGetSettings();
-  const next = aitResolveSettings({ ...current, ...patch });
+  const next = aitResolveSettings({ ...current, ...(typeof patch === 'function' ? patch(current) : patch) });
   const { apiKey, baseUrl, model, ...stored } = next;
   const keys = {};
   if (next.sessionKeys) {
@@ -352,7 +358,7 @@ function aitProviderType(settings) {
 }
 
 // Solo Google Chrome trae Gemini Nano; Brave, Edge, Opera y Vivaldi exponen la API pero sin modelo,
-// y ninguno trae el Traductor de Chrome.
+// y ninguno trae siempre el Traductor de Chrome (Brave, según la instalación).
 function aitBrowserName() {
   if (navigator.brave) return 'Brave';
   const brands = (navigator.userAgentData?.brands || []).map((b) => b.brand);
@@ -411,8 +417,9 @@ function aitPickModel(provider, ids) {
     // La versión estable más nueva que calza con re; '' si no hay.
     const newest = (re) => ids.map((id) => [id, re.exec(id)]).filter(([, m]) => m)
       .sort((a, b) => parseFloat(b[1][1]) - parseFloat(a[1][1]))[0]?.[0] || '';
-    // Flash-Lite: el que Google recomienda para alto volumen, y casi no piensa.
-    return newest(/^gemini-([\d.]+)-flash-lite$/) || newest(/^gemini-([\d.]+)-flash$/)
+    // Flash-Lite: el que Google recomienda para alto volumen, y casi no piensa. El alias primero: Google lo pasa al más
+    // nuevo, y un nombre fijo guardado envejece.
+    return ids.find((id) => id === 'gemini-flash-lite-latest') || newest(/^gemini-([\d.]+)-flash-lite$/) || newest(/^gemini-([\d.]+)-flash$/)
       || ids.find((id) => /flash/.test(id) && !/lite/.test(id)) || ids[0] || '';
   }
   if (type === 'anthropic') return ids.find((id) => /haiku/.test(id)) || ids[0] || '';
@@ -430,8 +437,21 @@ function aitGeminiThinking(model) {
   return Number(/^gemini-(\d+)/.exec(m)?.[1]) >= 3 ? { thinkingLevel: 'low' } : null;
 }
 
+// Un sitio como lo pega el usuario ("https://Example.com:8080/news") → como lo da location.hostname.
+function aitHost(text) {
+  const t = String(text).trim();
+  try { return new URL(/^[a-z]+:\/\//i.test(t) ? t : `http://${t}`).hostname; } catch { return t.toLowerCase(); }
+}
+
 function aitHostMatches(list, hostname) {
-  return (list || []).some((h) => hostname === h || hostname.endsWith('.' + h));
+  return (list || []).map(aitHost).some((h) => h && (hostname === h || hostname.endsWith('.' + h)));
+}
+
+// La dirección de un servidor escrita sin http://: https, salvo que sea de esta máquina o de la red local.
+function aitServerUrl(text) {
+  const t = String(text).trim();
+  if (!t || /^[a-z]+:\/\//i.test(t)) return t;
+  return `${/^([\d.]+|\[[\da-f:]+\]|[^./:]+|[^/:]+\.local)(:\d+)?(\/|$)/i.test(t) ? 'http' : 'https'}://${t}`;
 }
 
 // "Recientes": la nueva primero, sin repetir texto + idioma (conserva la estrella), 20 sin estrella y los favoritos
@@ -442,6 +462,15 @@ function aitAddRecent(history, entry, max = 20) {
   return [{ ...entry, fav: Boolean(history.find(same)?.fav) }, ...history.filter((h) => !same(h))]
     .filter((h) => h.fav || free++ < max)
     .slice(0, 120);
+}
+
+// "Recientes" la escriben el popup y el background: se cambia siempre sobre lo guardado, de a uno.
+function aitUpdateRecent(change) {
+  return navigator.locks.request('ait-history', async () => {
+    const next = change((await chrome.storage.local.get('history')).history || []);
+    await chrome.storage.local.set({ history: next });
+    return next;
+  });
 }
 
 // Día de la cuota de Gemini: Google la reinicia a medianoche hora del Pacífico.

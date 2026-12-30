@@ -47,7 +47,7 @@ function aitTranslatorAvailability(src, dst) {
 
 function aitTranslatorUnavailableMsg(avail) {
   const browser = aitBrowserName();
-  // Brave sí lo trae: el navegador solo se nombra cuando la API no existe.
+  // Brave lo trae según la instalación: el navegador solo se nombra cuando la API no existe.
   if (avail === 'missing' && browser !== 'Google Chrome') {
     return aitT('errTrBrowser', browser, AIT_PROVIDERS.gemini.label);
   }

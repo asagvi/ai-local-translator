@@ -14,6 +14,10 @@ assert.ok(!gemini.some((m) => /image|embedding|tts|live/.test(m)), `quedan model
 // Para traducir conviene Flash-Lite: más rápido y casi sin thinking. Si no hay, el Flash estable más nuevo.
 assert.strictEqual(aitPickModel('gemini', gemini), 'gemini-2.5-flash-lite');
 assert.strictEqual(aitPickModel('gemini', ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.6-flash-lite-preview']), 'gemini-3.5-flash-lite');
+// El alias que Google mueve al Flash-Lite más nuevo: guardado, no envejece. Los otros alias no cuentan.
+assert.strictEqual(aitPickModel('gemini', ['gemini-flash-latest', 'gemini-3.5-flash-lite', 'gemini-flash-lite-latest', 'gemini-3.8-flash']), 'gemini-flash-lite-latest');
+assert.strictEqual(aitPickModel('gemini', ['gemini-flash-latest', 'gemini-3.5-flash-lite']), 'gemini-3.5-flash-lite');
+assert.strictEqual(aitGeminiThinking('gemini-flash-lite-latest'), null);
 assert.strictEqual(aitPickModel('gemini', ['gemini-10-flash', 'gemini-9.5-flash']), 'gemini-10-flash');
 assert.strictEqual(aitPickModel('gemini', ['gemini-3-flash-preview', 'gemini-2.5-pro']), 'gemini-3-flash-preview');
 

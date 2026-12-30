@@ -100,7 +100,7 @@ function httpError(status, raw, retryHeader) {
   msg = String(msg).slice(0, 300);
   // Google responde 400 a una key mal copiada.
   if (status === 401 || status === 403 || /API.?key.?(not valid|invalid)/i.test(msg)) return aitFatal(aitT('errKey', status, msg));
-  if (status === 404) return aitFatal(aitT('err404', msg));
+  if (status === 404) return Object.assign(aitFatal(aitT('err404', msg)), { notFound: true });
   return new Error(`Error ${status}: ${msg}`);
 }
 
@@ -145,6 +145,9 @@ async function callNano(s, system, user, opts) {
   return r.text;
 }
 
+// Sin las marcas <gN> y <xN/>: chrome.i18n las toma como texto y se confunde de idioma.
+const plainText = (t) => t.replace(/<\/?[gx]\d+\s*\/?>/g, ' ');
+
 // Detector de idioma de las extensiones (chrome.i18n): respaldo de LanguageDetector, que Brave no trae. Sin un resultado fiable, fallback.
 async function detectText(text, fallback) {
   try {
@@ -159,12 +162,14 @@ async function detectText(text, fallback) {
 async function callChromeTranslator(s, texts, pageLang, srcLang) {
   await ensureOffscreen();
   const lang = String(pageLang || '').toLowerCase().split('-')[0];
+  const plain = texts.map(plainText);
   const r = await chrome.runtime.sendMessage({
     target: 'offscreen',
     type: 'chrome-translate',
     texts,
     // El offscreen prueba LanguageDetector primero; esto es lo que usa si no está.
-    pageLang: srcLang ? lang : await detectText(texts.join('\n'), lang),
+    pageLang: srcLang ? lang : await detectText(plain.join('\n'), lang),
+    langs: srcLang ? [] : await Promise.all(plain.map((t) => detectText(t, ''))),
     outLang: aitLangCode(s.targetLang),
     srcLang,
   });
@@ -190,7 +195,7 @@ function providerBase(s) {
   // Los servicios en la nube tienen dirección fija (Opciones no muestra el campo): una guardada de otro servicio no cuenta.
   const fixed = preset.needsKey && preset.baseUrl;
   let base = (fixed || s.baseUrl || preset.baseUrl || '').replace(/\/+$/, '');
-  if (!base) throw aitFatal(aitT('errNoBase'));
+  if (!URL.canParse(base)) throw aitFatal(aitT('errNoBase'));
   // LM Studio y Ollama sirven la API compatible con OpenAI en /v1; sin ruta, LM Studio responde 200 con un error.
   if (['lmstudio', 'ollama'].includes(s.provider) && /^https?:\/\/[^/]+$/i.test(base)) base += '/v1';
   if (preset.needsKey && !s.apiKey) throw aitFatal(aitT('errNoKey'));
@@ -250,6 +255,17 @@ function noteUsage(change) {
   return usageChain;
 }
 
+// Google retira modelos: si el guardado ya no existe, se usa el recomendado de hoy y, si responde, queda guardado.
+async function replaceModel(s, error, call) {
+  const { models } = await handleModels({ settings: { provider: 'gemini', apiKey: s.apiKey } }).catch(() => ({ models: [] }));
+  const model = aitPickModel('gemini', models.filter((id) => id !== s.model));
+  if (!model) throw error;
+  const text = await call({ ...s, model });
+  await aitSaveSettings(({ services }) => (services.gemini?.model === s.model
+    ? { services: { ...services, gemini: { ...services.gemini, model } } } : {}));
+  return text;
+}
+
 async function callLLM(s, system, user, maxTokens = 8192, opts = {}) {
   const type = aitProviderType(s);
   // El Traductor de Chrome usa Gemini Nano como respaldo.
@@ -290,6 +306,10 @@ async function callLLM(s, system, user, maxTokens = 8192, opts = {}) {
   try {
     data = await post();
   } catch (e) {
+    // Solo Gemini: en un servicio de pago, cambiar de modelo cambia el precio.
+    if (e.notFound && type === 'gemini' && !opts.keepModel) {
+      return replaceModel(s, e, (next) => callLLM(next, system, user, maxTokens, { ...opts, keepModel: true }));
+    }
     const wait = type === 'gemini' && /^RATE_LIMIT:(\d+)/.exec(e.message)?.[1];
     if (wait) noteUsage((u) => { u.limitedAt = Date.now(); u.limitedUntil = Number(wait) > 0 ? Date.now() + Number(wait) * 1000 : 0; });
     // Un modelo puede no aceptar ese nivel de thinking (Gemini) o el campo de razonamiento (Ollama): se repite sin él.
@@ -401,8 +421,7 @@ async function remember(msg) {
   const t = String(msg.translation || '').trim().slice(0, 10000);
   if (!o || !t) return { ok: false };
   const lang = String(msg.lang || '').slice(0, 60);
-  const { history = [] } = await chrome.storage.local.get('history');
-  await chrome.storage.local.set({ history: aitAddRecent(history, { o, t, lang, at: Date.now() }) });
+  await aitUpdateRecent((history) => aitAddRecent(history, { o, t, lang, at: Date.now() }));
   return { ok: true };
 }
 
@@ -443,7 +462,7 @@ const PROFILE_SCHEMA = {
 };
 
 async function handleProfile(msg) {
-  const s = await aitGetSettings();
+  const s = withTarget(await aitGetSettings(), msg.targetLang);
   const key = `p:${s.targetLang}:${modelId(s)}:${msg.data.url}`;
   try {
     const cached = await chrome.storage.session.get(key);
@@ -517,9 +536,10 @@ function fixInTurn(call) {
   return job;
 }
 
-// La tarjeta de la selección puede pedir otro idioma: solo uno de la lista.
+// La tarjeta de la selección, o una página que empezó en otro idioma, piden el suyo: solo uno que se reconozca.
+// shortcut: uno escrito a mano que no se reconoce ("español rioplatense") pasa al de los ajustes si se cambia a mitad.
 function withTarget(s, lang) {
-  return AIT_LANGUAGES.includes(lang) ? { ...s, targetLang: lang } : s;
+  return typeof lang === 'string' && aitLangCode(lang) ? { ...s, targetLang: lang } : s;
 }
 
 function resultMap(text) {
@@ -539,7 +559,7 @@ function resultMap(text) {
 async function detectEach(list) {
   await ensureOffscreen();
   return Promise.all(list.map(async (it) => {
-    const text = it.t.replace(/<\/?[gx]\d+\/?>/g, ' ').slice(0, 2000);
+    const text = plainText(it.t).slice(0, 2000);
     const r = await chrome.runtime.sendMessage({ target: 'offscreen', type: 'detect', text }).catch(() => null);
     return r?.lang || await detectText(text, '');
   }));
@@ -555,8 +575,9 @@ function withService(s, id) {
   return id === 'chrome' ? { ...s, provider: 'chrome' } : { ...s, provider: 'gemini', ...aitServiceFields(s.services || {}, 'gemini') };
 }
 
-async function handleTranslate(msg) {
-  const stored = await aitGetSettings();
+// stored: Opciones prueba el formulario sin guardar; un content script no puede mandar ajustes.
+async function handleTranslate(msg, stored) {
+  stored ??= await aitGetSettings();
   if (msg.compare && msg.compare !== compareService(stored)) throw new Error('Servicio no disponible para comparar');
   const s = withService(withTarget(stored, msg.targetLang), msg.compare);
   // El glosario de este sitio: las reglas generales más las de "@dominio".
@@ -607,9 +628,12 @@ async function handleTranslate(msg) {
     trAvailability = availability || '';
     trPair = pair || '';
     if (texts) {
-      pending.forEach((it, i) => { results[it.id] = texts[i]; });
-      if (s.useCache) await cacheStore(Object.fromEntries(pending.filter((it, i) => texts[i] !== it.t).map((it) => [cacheKey(s, it.t, src), results[it.id]])));
-      pending = [];
+      // null: un texto en otro idioma que no está descargado.
+      const ready = pending.filter((it, i) => texts[i] !== null);
+      const left = pending.filter((it, i) => texts[i] === null);
+      pending.forEach((it, i) => { if (texts[i] !== null) results[it.id] = texts[i]; });
+      if (s.useCache) await cacheStore(Object.fromEntries(ready.filter((it) => results[it.id] !== it.t).map((it) => [cacheKey(s, it.t, src), results[it.id]])));
+      pending = left;
     }
   }
 
@@ -637,7 +661,7 @@ async function handleTranslate(msg) {
         additionalProperties: false,
       };
       const payload = JSON.stringify(list.map((it) => ({ id: String(it.id), h: it.h, t: it.t })));
-      return callLLM(aitApiSettings(s), system, payload, 8192, { schema, pageLang: src || msg.page?.lang });
+      return callLLM(aitApiSettings(s), system, payload, 8192, { schema, pageLang: src || msg.page?.lang, keepModel: msg.test });
     };
     let text;
     try {
@@ -747,8 +771,8 @@ async function handleModels(msg) {
   };
 }
 
-async function handleTest() {
-  const s = await aitGetSettings();
+async function handleTest(msg) {
+  const s = aitResolveSettings({ ...await aitGetSettings(), ...msg.settings });
   const r = await handleTranslate({
     noCache: true,
     // Con "Traductor de Chrome + Google Gemini" se prueba Gemini, que corrige: el Traductor ya lo comprueba su estado.
@@ -759,7 +783,7 @@ async function handleTest() {
       { id: 1, h: 'button', t: 'Sign in' },
     ],
     page: { url: 'https://example.com/shop', title: 'Test' },
-  });
+  }, s);
   const model = aitIsLocal(aitApiSettings(s)) ? aitT('onDevice', AIT_PROVIDERS[s.provider].label) : aitServiceName(s);
   return { ok: true, sample: r.results, model };
 }
@@ -852,7 +876,7 @@ chrome.runtime.onInstalled.addListener(async (details) => {
     contexts: ['selection'],
   });
   if (details.reason !== 'install') return;
-  // Sin Traductor de Chrome (Edge, Opera, Chromium…; Brave sí lo trae) se arranca con Gemini y Opciones pide la key.
+  // Sin Traductor de Chrome (Edge, Opera, Chromium, Brave con perfil nuevo…) se arranca con Gemini y Opciones pide la key.
   if (['missing', 'unavailable'].includes(await translatorAvailability(await aitGetSettings()))) {
     await aitSaveSettings({ provider: 'gemini', ...AIT_PROVIDERS.gemini.tuning });
   }
@@ -865,6 +889,19 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
     sendToTab(tab.id, { type: 'selection', text: info.selectionText || '' }, info.frameId || 0).catch((e) => console.warn('[Traductor IA]', e));
   }
 });
+
+// Una sola ventana por descarga: un doble clic, o pedirla de nuevo, trae la que ya está abierta.
+let downloadChain = Promise.resolve();
+function openDownload(url) {
+  const job = downloadChain.then(async () => {
+    const { downloadWin } = await chrome.storage.session.get('downloadWin');
+    if (downloadWin?.url === url && await chrome.windows.update(downloadWin.id, { focused: true }).catch(() => null)) return;
+    const { id } = await chrome.windows.create({ url, type: 'popup', width: 420, height: 280 });
+    await chrome.storage.session.set({ downloadWin: { url, id } });
+  });
+  downloadChain = job.catch(() => {});
+  return job;
+}
 
 /* ------------------------------------------------------------------ */
 /* Mensajes                                                           */
@@ -893,14 +930,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const r = await chrome.runtime.sendMessage({ target: 'offscreen', type: 'detect', text: String(msg.text || '').slice(0, 2000) });
         return { ok: true, lang: r?.lang || await detectText(msg.text || '', '') };
       }
-      case 'test': return handleTest();
+      case 'test': return handleTest(msg);
       case 'models': return handleModels(msg);
       case 'clearCache': return { ok: true, removed: await clearCache() };
       case 'download': {
         // El Traductor solo baja un idioma con un clic en una página de la extensión: la tarjeta abre esta ventana.
         const pair = String(msg.pair || '');
         if (!/^[a-z]{2,3}(-[a-z]+)?>[a-z]{2,3}(-[a-z]+)?$/i.test(pair) || sender.tab?.id == null) return { ok: false, error: 'Mensaje no permitido' };
-        await chrome.windows.create({ url: `descargar.html?${new URLSearchParams({ pair, tab: sender.tab.id })}`, type: 'popup', width: 420, height: 280 });
+        await openDownload(`descargar.html?${new URLSearchParams({ pair, tab: sender.tab.id })}`);
         return { ok: true };
       }
       case 'remember': return sender.tab ? remember(msg) : { ok: false, error: 'Mensaje no permitido' };

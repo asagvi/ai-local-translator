@@ -34,7 +34,9 @@
     'font', 'big', 'img', 'br', 'wbr', 'del', 'ins', 'tt', 'ruby', 'rt', 'rp',
   ]);
   // Clases típicas de resaltadores y editores de código (GitHub, Prism, highlight.js, CodeMirror, Monaco...).
-  const CODE_CLASS_RE = /(?:^|\s)(?:hljs|prism-|codemirror|cm-editor|cm-content|cm-line|monaco-editor|view-lines|ace_|blob-code|react-code|react-file-line|code-?block|codehilite|sourcecode|highlight-source|gist-(?:file|data|meta)|katex|mathjax|mjx-|shiki|line-numbers|diff-(?:line|code)|terminal-output|xterm)/i;
+  const CODE_CLASS_RE = /(?:^|\s)(?:hljs|prism-|codemirror|cm-editor|cm-content|cm-line|monaco-editor|view-lines|ace_|blob-code|react-code|react-file-line|code-?block|codehilite|sourcecode|highlight-source|gist-(?:file|data|meta)|katex|mjx-|shiki|line-numbers|diff-(?:line|code)|terminal-output|xterm)/i;
+  // Con mayúsculas: es la clase que pone MathJax en la fórmula. En minúsculas, arXiv marca el título y el resumen.
+  const MATHJAX_RE = /(?:^|\s)MathJax/;
   const MONO_RE = /mono|consol|menlo|monaco|courier|fira code|hack\b|inconsolata|lucida console|sfmono/i;
   const TAG_RE = /<(\/?)g(\d+)\s*>|<x(\d+)\s*\/?>|<\/x\d+\s*>/g;
   const LETTER_RE = /\p{L}/u;
@@ -45,6 +47,8 @@
 
   let settings = null;
   let mode = 'off'; // 'off' | 'translated' | 'original'
+  let epoch = 0; // sube en stopAll(): lo que llega de una tanda anterior se descarta
+  let pageTarget = ''; // idioma con el que empezó esta página: otra pestaña puede cambiar el de los ajustes
   let segments = [];
   let queue = [];
   let inflight = 0;
@@ -72,6 +76,8 @@
   let known = new WeakMap(); // nodo de texto -> valor esperado (ya procesado)
   let segOf = new WeakMap(); // nodo de texto -> segmento dueño
   let attrKnown = new WeakMap(); // elemento -> {attr: valor esperado}
+  let changesOf = new WeakMap(); // host -> {n, at}: cambios seguidos de su texto
+  let scanAt = 0;
   const pageMemo = new Map(); // texto fuente -> traducción validada
   const hostSegs = new Map(); // elemento observado -> segmentos pendientes
 
@@ -134,7 +140,7 @@
     else if (el.isContentEditable) v = true;
     else {
       const cls = el.getAttribute('class');
-      if (cls && (/(?:^|\s)notranslate(?:\s|$)/.test(cls) || (CODE_CLASS_RE.test(cls) && !inTextFile(el)))) v = true;
+      if (cls && (/(?:^|\s)notranslate(?:\s|$)/.test(cls) || MATHJAX_RE.test(cls) || (CODE_CLASS_RE.test(cls) && !inTextFile(el)))) v = true;
       else if (userSkip) {
         try { v = el.matches(userSkip); } catch { v = false; }
       }
@@ -272,6 +278,16 @@
       .replace(/ {2,}/g, ' ');
   }
 
+  // Un texto que cambia solo (contador, respuesta que se va escribiendo) gastaría una consulta por cambio: desde el tercer
+  // cambio seguido se espera a que quede quieto. shortcut: lo que cambia cada más de QUIET_MS sigue costando una por cambio.
+  const QUIET_MS = 5000;
+  function quietUntil(host) {
+    const c = changesOf.get(host);
+    const n = !c ? 0 : c.at === scanAt ? c.n : scanAt - c.at < QUIET_MS ? c.n + 1 : 0;
+    changesOf.set(host, { n, at: scanAt });
+    return n > 2 ? scanAt + QUIET_MS : 0;
+  }
+
   function makeSegment(host, run, out) {
     const hostMono = hasDirectText(host) && isMono(host);
     let ctx = { texts: [], atoms: [], groups: [], hostMono };
@@ -287,8 +303,12 @@
       if (o && o.applied && !o.stale) olds.add(o);
     }
     if (olds.size) {
+      // En un shadow root el padre no es el host. Los nodos originales de un texto reordenado vuelven a la página.
+      const parent = run[0].parentNode;
+      const mine = new Set(run);
+      for (const o of olds) o.undo?.rebuild?.run.forEach((n) => mine.add(n));
       olds.forEach(supersede);
-      run = run.filter((n) => n.parentNode === host);
+      run = Array.from(parent.childNodes).filter((n) => mine.has(n));
       ctx = { texts: [], atoms: [], groups: [], hostMono };
       ({ items, s } = buildItems(run, ctx));
       if (!ctx.texts.length) return;
@@ -316,6 +336,7 @@
       captured: ctx.texts.map((n) => n.nodeValue),
       state: 'new',
       attempts: 0,
+      quietUntil: quietUntil(host),
     };
     for (const n of ctx.texts) {
       const old = segOf.get(n);
@@ -420,6 +441,7 @@
   }
 
   function scan(root) {
+    scanAt = Date.now();
     const out = [];
     collect(root, out);
     collectAttrs(root, out);
@@ -473,15 +495,18 @@
     const key = location.href.split('#')[0];
     if (profilePromise && profileKey === key) return profilePromise;
     profileKey = key;
+    const mine = epoch;
+    const old = () => mine !== epoch || key !== profileKey;
     analyzing = true;
     updateBadge();
     // Con LM Studio u Ollama el perfil tarda de 8 s a más de 30 s; el límite es el de fetchJSON().
     const timeout = new Promise((resolve) => setTimeout(() => resolve({ ok: false, error: 'timeout' }), aitLocalServer(settings) ? 120000 : 30000));
     profilePromise = Promise.race([
-      chrome.runtime.sendMessage({ type: 'profile', data: gatherPageInfo() }),
+      chrome.runtime.sendMessage({ type: 'profile', data: gatherPageInfo(), targetLang: pageTarget }),
       timeout,
     ])
       .then((r) => {
+        if (old()) return null;
         if (!r?.ok) {
           if (r?.fatal) fatalError = r.error;
           return null;
@@ -491,6 +516,7 @@
       })
       .catch(() => null)
       .finally(() => {
+        if (old()) return;
         analyzing = false;
         updateBadge();
       });
@@ -514,6 +540,8 @@
 
   function enqueue(seg) {
     if (seg.state !== 'new' || seg.stale) return;
+    const wait = (seg.quietUntil || 0) - Date.now();
+    if (wait > 0 && !pageMemo.has(seg.src)) { setTimeout(enqueue, wait, seg); return; }
     seg.state = 'queued';
     queue.push(seg);
     scheduleFlush();
@@ -571,6 +599,8 @@
   }
 
   async function sendBatch(batch, noCache) {
+    const mine = epoch;
+    const later = (fn) => setTimeout(() => { if (mine === epoch) fn(); }, 0);
     // Nano tarda segundos por reintento: si ocupara el turno, frenaría al Traductor de Chrome.
     const fallback = noCache && aitProviderType(settings) === 'chrome';
     if (fallback) fallbacks++;
@@ -588,16 +618,19 @@
 
     try {
       await ensureProfile();
+      if (mine !== epoch) return;
       if (fatalError) throw aitFatal(fatalError);
       const res = await chrome.runtime.sendMessage({
         type: 'translate',
         items,
         profile,
         page: { url: location.href.split('#')[0], title: document.title, lang: document.documentElement.lang || '' },
+        targetLang: pageTarget,
         sourceLang: srcLang,
         noCache,
         retry: noCache,
       });
+      if (mine !== epoch) return;
       if (!res?.ok) throw Object.assign(new Error(res?.error || aitT('errNoReply')), { fatal: res?.fatal });
       const retry = [];
       for (const it of items) {
@@ -619,17 +652,18 @@
       }
       // Reintento sin caché (la IA rompió las etiquetas o se saltó el segmento): de a uno, salvo con una IA que
       // corrige al Traductor, que los recibe juntos para no gastar una consulta por frase.
-      if (settings.provider === 'hybrid' && again.length) setTimeout(() => sendBatch(again, true), 0);
-      else for (const s of again) setTimeout(() => sendBatch([s], true), 0);
+      if (settings.provider === 'hybrid' && again.length) later(() => sendBatch(again, true));
+      else for (const s of again) later(() => sendBatch([s], true));
     } catch (e) {
+      if (mine !== epoch) return;
       const msg = e?.message || String(e);
       if (msg === 'TRUNCATED' && batch.length > 1) {
         const half = Math.ceil(batch.length / 2);
         batch.forEach((s) => { s.state = 'queued'; });
-        setTimeout(() => {
+        later(() => {
           sendBatch(batch.slice(0, half), noCache);
           sendBatch(batch.slice(half), noCache);
-        }, 0);
+        });
       } else if (msg.startsWith('RATE_LIMIT')) {
         // Límite de la capa gratis: esperar lo que pide la API y seguir, sin gastar reintentos.
         const secs = Math.max(5, Number(msg.split(':')[1]) || 15);
@@ -658,10 +692,13 @@
         lastSoftError = msg;
       }
     } finally {
-      if (fallback) fallbacks--;
-      else inflight--;
-      scheduleFlush();
-      updateBadge();
+      // stopAll() ya puso en cero los contadores de una tanda anterior.
+      if (mine === epoch) {
+        if (fallback) fallbacks--;
+        else inflight--;
+        scheduleFlush();
+        updateBadge();
+      }
     }
   }
 
@@ -838,22 +875,34 @@
       run: seg.run.slice(),
       groupChildren: seg.ctx.groups.map((g) => Array.from(g.childNodes)),
       newTop: [],
+      made: [], // [texto nuestro, el original que ocupa su lugar]
     };
     undo.rebuild = rb;
+    const itemsOf = (id, items = seg.items) => {
+      for (const i of items) {
+        if (i.k !== 'g') continue;
+        const hit = i.id === id ? i.children : itemsOf(id, i.children);
+        if (hit) return hit;
+      }
+      return null;
+    };
 
-    const build = (children) => {
+    const build = (children, items) => {
       const frag = document.createDocumentFragment();
+      const texts = items.filter((i) => i.k === 't').map((i) => i.node);
       for (const c of children) {
         if (typeof c === 'string') {
           if (!c) continue;
           const tn = document.createTextNode(c);
           known.set(tn, c);
+          segOf.set(tn, seg);
+          rb.made.push([tn, texts.shift()]);
           frag.appendChild(tn);
         } else if (c.x !== undefined) {
           frag.appendChild(seg.ctx.atoms[c.x]);
         } else {
           const el = seg.ctx.groups[c.g];
-          const inner = build(c.children);
+          const inner = build(c.children, itemsOf(c.g));
           el.replaceChildren(inner);
           frag.appendChild(el);
         }
@@ -871,7 +920,7 @@
       if (typeof rootChildren[li] === 'string') rootChildren[li] = edgeSpaces(seg, rootChildren[li], false, true);
       else rootChildren.push(' ');
     }
-    const frag = build(rootChildren);
+    const frag = build(rootChildren, seg.items);
     rb.newTop = Array.from(frag.childNodes);
     for (const n of seg.run) if (n.parentNode === parent) parent.removeChild(n);
     parent.insertBefore(frag, anchor.nextSibling);
@@ -905,7 +954,7 @@
     box.setAttribute('translate', 'no');
     box.className = 'notranslate ait-bilingue';
     // Para que el lector de pantalla lo lea con la voz del idioma de destino.
-    const lang = aitLangCode(settings.targetLang);
+    const lang = aitLangCode(pageTarget);
     if (lang) box.lang = lang;
     // Pegada al original y con el riel verde de "traducido": se lee como parte del mismo bloque, en fondo claro u oscuro.
     box.style.cssText = 'display:block;margin-top:.25em;padding-left:.7em;border-left:3px solid #1f9d7f;font-size:.92em;';
@@ -932,8 +981,14 @@
       if (isBilingual(seg)) {
         const box = bilingualBlock(seg);
         const last = seg.run[seg.run.length - 1];
-        last.parentNode.insertBefore(box, last.nextSibling);
         undo.created.push(box);
+        // En un contenedor flex o grid quedaría al costado: el texto y su traducción van juntos en un solo ítem.
+        if (/flex|grid/.test(display(seg.host))) {
+          undo.wrap = document.createElement('span');
+          undo.wrap.style.minWidth = '0';
+          last.parentNode.insertBefore(undo.wrap, seg.run[0]);
+          undo.wrap.append(...seg.run, box);
+        } else last.parentNode.insertBefore(box, last.nextSibling);
       } else if (sameShape(seg.items, seg.parsed.children)) applyInPlace(seg, seg.items, seg.parsed.children, undo, true);
       else applyRebuild(seg, undo);
     } catch (e) {
@@ -942,54 +997,57 @@
     seg.undo = undo;
   }
 
-  // Retira un segmento reemplazado: restaura solo los nodos que siguen teniendo nuestro texto.
+  // Vuelve al original solo lo que sigue como lo dejamos: lo que cambió la página se queda.
+  function restore(seg, u) {
+    const ours = (n) => known.get(n) === n.nodeValue;
+    for (const [n, v] of u.texts) if (ours(n)) { n.nodeValue = v; known.set(n, v); }
+    for (const n of u.created) if (n.nodeType === 1 || ours(n)) n.remove();
+    if (u.wrap?.isConnected) u.wrap.replaceWith(...u.wrap.childNodes);
+    const rb = u.rebuild;
+    // Sin el ancla en su lugar, la página ya reemplazó todo: no hay nada que reponer.
+    if (!rb || rb.anchor.parentNode !== rb.parent) return;
+    const keep = new Set();
+    for (const [n, orig] of rb.made) {
+      if (ours(n)) continue;
+      // shortcut: el texto que cambió la página va al original que ocupa el mismo orden en la frase.
+      if (orig) orig.nodeValue = n.nodeValue;
+      else keep.add(n);
+    }
+    const built = new Set([...rb.made.map(([n]) => n), ...seg.ctx.groups, ...seg.ctx.atoms]);
+    const added = seg.ctx.groups.map((g) => Array.from(g.childNodes).filter((n) => !built.has(n) || keep.has(n)));
+    rb.newTop.forEach((n) => { if (n.parentNode === rb.parent && !keep.has(n)) n.remove(); });
+    seg.ctx.groups.forEach((g, i) => g.replaceChildren(...rb.groupChildren[i], ...added[i]));
+    rb.anchor.after(...rb.run);
+    rb.anchor.remove();
+  }
+
+  // Retira un segmento cuyo texto cambió la página.
   function supersede(seg) {
     seg.stale = true;
     const u = seg.undo;
     seg.undo = null;
-    if (!u || u.rebuild) return;
-    for (const [n, v] of u.texts) {
-      if (known.get(n) === n.nodeValue) { n.nodeValue = v; known.set(n, v); }
-    }
-    for (const n of u.created) {
-      if (n.nodeType === 1 || known.get(n) === n.nodeValue) n.remove();
-    }
+    if (u) restore(seg, u);
   }
 
   function undoSeg(seg) {
     if (!seg.applied || seg.stale) return;
     seg.applied = false;
     if (seg.kind === 'attr') {
-      if (seg.el.isConnected) {
-        seg.el.setAttribute(seg.attr, seg.orig);
-        const exp = attrKnown.get(seg.el) || {};
-        exp[seg.attr] = seg.orig;
-        attrKnown.set(seg.el, exp);
-      }
+      if (seg.el.getAttribute(seg.attr) !== seg.translation) return; // lo cambió la página
+      seg.el.setAttribute(seg.attr, seg.orig);
+      const exp = attrKnown.get(seg.el) || {};
+      exp[seg.attr] = seg.orig;
+      attrKnown.set(seg.el, exp);
       return;
     }
     const u = seg.undo;
+    seg.undo = null;
     if (!u) return;
     try {
-      for (let i = u.texts.length - 1; i >= 0; i--) {
-        const [n, v] = u.texts[i];
-        n.nodeValue = v;
-        known.set(n, v);
-      }
-      u.created.forEach((n) => n.remove());
-      if (u.rebuild) {
-        const rb = u.rebuild;
-        rb.newTop.forEach((n) => { if (n.parentNode === rb.parent) n.remove(); });
-        seg.ctx.groups.forEach((g, i) => g.replaceChildren(...rb.groupChildren[i]));
-        const frag = document.createDocumentFragment();
-        rb.run.forEach((n) => frag.appendChild(n));
-        rb.parent.insertBefore(frag, rb.anchor.nextSibling);
-        rb.anchor.remove();
-      }
+      restore(seg, u);
     } catch (e) {
       console.warn('[Traductor IA] no se pudo restaurar un segmento', e);
     }
-    seg.undo = null;
   }
 
   /* ---------------------------------------------------------------- */
@@ -1005,12 +1063,12 @@
       if (r.type === 'characterData') {
         const n = r.target;
         if (known.get(n) === n.nodeValue) continue;
-        if (n.parentElement) pendingRoots.add(n.parentElement);
+        if (parentAcross(n)) pendingRoots.add(parentAcross(n));
       } else if (r.type === 'childList') {
         for (const n of r.addedNodes) {
           if (n.nodeType === 3) {
             if (known.get(n) === n.nodeValue) continue;
-            if (n.parentElement) pendingRoots.add(n.parentElement);
+            if (parentAcross(n)) pendingRoots.add(parentAcross(n));
           } else if (n.nodeType === 1 && n.id !== BADGE_ID) {
             pendingRoots.add(n);
           }
@@ -1031,7 +1089,7 @@
     const hosts = new Set();
     for (let el of pendingRoots) {
       if (!el.isConnected) continue;
-      while (el.parentElement && el !== document.body && isInlineEl(el)) el = el.parentElement;
+      while (parentAcross(el) && el !== document.body && isInlineEl(el)) el = parentAcross(el);
       hosts.add(el);
     }
     pendingRoots = new Set();
@@ -1039,8 +1097,9 @@
     const root = rootForScan();
     for (const h of list) {
       if (h !== document.body && inSkipped(h)) continue;
-      if (root !== document.body && !inside(root, h)) continue;
-      scan(h);
+      if (root === document.body || inside(root, h)) scan(h);
+      // "Solo el artículo": lo que llegó trae adentro el artículo nuevo (SPA).
+      else if (inside(h, root)) scan(root);
     }
   }
 
@@ -1134,6 +1193,7 @@
   // Lo que hace falta antes del primer escaneo, de la página o de un párrafo.
   function begin() {
     mode = 'translated';
+    pageTarget = settings.targetLang;
     fatalError = '';
     lastSoftError = '';
     loadUserSkip();
@@ -1145,6 +1205,8 @@
   function translatePage() {
     if (!document.body) return;
     if (mode === 'translated' && !partial) return;
+    // Cambió el idioma en los ajustes desde que se tradujo: se empieza de nuevo con el actual.
+    if (mode !== 'off' && pageTarget !== settings.targetLang) stopAll();
     if (mode === 'original') { showTranslated(); return; }
     if (mode === 'translated') resetCaches();
     else begin();
@@ -1163,11 +1225,15 @@
   let partial = false;
   function translateBlock(block) {
     if (mode === 'original') return;
-    if (mode === 'off') {
+    const fresh = mode === 'off';
+    if (fresh) {
       begin();
       partial = true;
     } else resetCaches();
-    if (!scan(block).length) return;
+    if (!scan(block).length) {
+      if (fresh) stopAll();
+      return;
+    }
     ensureProfile();
     notifyState();
     updateBadge();
@@ -1199,6 +1265,11 @@
 
   function stopAll() {
     if (mode === 'translated') showOriginal();
+    epoch++;
+    segments.forEach((s) => { s.stale = true; });
+    inflight = 0;
+    fallbacks = 0;
+    analyzing = false;
     stopObserving();
     shadowRoots = new Set();
     io.disconnect();
@@ -1210,6 +1281,7 @@
     known = new WeakMap();
     segOf = new WeakMap();
     attrKnown = new WeakMap();
+    changesOf = new WeakMap();
     mode = 'off';
     partial = false;
     pageRoot = null;
@@ -1225,7 +1297,7 @@
   function toggle() {
     if (mode === 'off') translatePage();
     else if (mode === 'translated') showOriginal();
-    else showTranslated();
+    else translatePage();
   }
 
   function notifyState() {
@@ -1339,7 +1411,7 @@
       b.msg.textContent = aitT('progress', done, done + pending);
       b.tg.textContent = aitT('showOriginal');
     } else {
-      b.msg.textContent = errors ? aitT('badgeDoneErrors', settings.targetLang, errors) : aitT('badgeDone', settings.targetLang);
+      b.msg.textContent = errors ? aitT('badgeDoneErrors', pageTarget, errors) : aitT('badgeDone', pageTarget);
       b.msg.title = lastSoftError || '';
       b.tg.textContent = aitT('showOriginal');
       idleTimer = setTimeout(() => b.pill.classList.add('idle'), 2500);
@@ -1369,6 +1441,7 @@
   let selSeq = 0;
   // Lo que esperaba un idioma del Traductor: se vuelve a traducir cuando la ventana de descarga avisa.
   let selDownload = null;
+  let selPageLang = '';
   let selBlocks = null; // lo traducido en la tarjeta, para comparar con el otro servicio
 
   function ensureSel() {
@@ -1388,15 +1461,17 @@
         .tarjeta { position: fixed; inset: auto; margin: 0; box-sizing: border-box; width: min(480px, calc(100vw - 16px));
           color-scheme: dark; padding: 0; border: 1px solid #39425c; border-radius: 14px; background: #1b2238; color: #e6e9f1;
           font: 400 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; box-shadow: 0 16px 40px rgba(10, 14, 30, .45);
-          touch-action: manipulation; }
+          max-height: calc(100vh - 16px); touch-action: manipulation; }
+        .tarjeta:popover-open { display: flex; flex-direction: column; }
         .tarjeta:focus-visible { outline: 2px solid #5d6a92; outline-offset: -1px; }
-        .tarjeta__arriba { display: flex; align-items: center; gap: 10px; padding: 12px 12px 0 18px; font-size: 13px; color: #a0a8bc; }
+        .tarjeta__arriba { flex: none; display: flex; align-items: center; gap: 10px; padding: 12px 12px 0 18px; font-size: 13px; color: #a0a8bc; }
         .tarjeta__marca { flex: none; width: 22px; height: 22px; }
         .tarjeta__marca svg { display: block; width: 100%; height: 100%; }
         .tarjeta__lenguas { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; }
         .tarjeta__par { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
         .tarjeta__par[hidden], .tarjeta__idioma[hidden] { display: none; }
-        .tarjeta__cuerpo { padding: 12px 18px 16px; }
+        .tarjeta__cuerpo { padding: 12px 18px 16px; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+        .tarjeta__cuerpo:has(.tarjeta__comparacion:not([hidden])) .tarjeta__traduccion { max-height: 26vh; }
         .tarjeta__original { margin: 0; padding-left: 10px; border-left: 2px solid #39425c; color: #a0a8bc; font-size: 14px;
           overflow-wrap: anywhere; overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; }
         .tarjeta__original[hidden] { display: none; }
@@ -1417,7 +1492,7 @@
         .tarjeta__servicio + .tarjeta__traduccion { margin-top: 2px; }
         .tarjeta__servicio[hidden], .tarjeta__comparacion[hidden] { display: none; }
         .tarjeta__comparacion { margin-top: 14px; padding-top: 2px; border-top: 1px dashed #39425c; }
-        .tarjeta__acciones { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 8px 12px; border-top: 1px solid #2e3650; }
+        .tarjeta__acciones { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 8px 12px; border-top: 1px solid #2e3650; }
         .tarjeta__acciones[hidden] { display: none; }
         .tarjeta__accion { all: unset; flex: none; display: inline-flex; align-items: center; gap: 6px; cursor: pointer; padding: 6px 10px; border-radius: 8px;
           color: #c9cfdd; font-size: 13px; font-weight: 600; }
@@ -1490,6 +1565,12 @@
       principal: q('.tarjeta__servicio-principal'), servicio: q('.tarjeta__servicio-otro'),
     };
     const e = selEls;
+    // Otro idioma mientras se edita: se traduce lo escrito, no el texto anterior.
+    const again = () => {
+      if (!selLast) return;
+      const draft = e.editar.hidden ? '' : e.texto.value.trim();
+      translateSelection(draft && draft !== selLast.text ? { ...selLast, text: draft, range: null } : selLast);
+    };
     e.boton.setAttribute('aria-label', aitT('menuSelection'));
     e.boton.title = aitT('menuSelection');
     e.tarjeta.setAttribute('aria-label', aitT('translation'));
@@ -1498,13 +1579,13 @@
     e.origen.setAttribute('aria-label', aitT('translateFrom'));
     e.origen.addEventListener('change', () => {
       selSrc = e.origen.value;
-      if (selLast) translateSelection(selLast);
+      again();
     });
     // Solo para la tarjeta: la página y los ajustes siguen con su idioma.
     e.idioma.addEventListener('change', () => {
       if (selLast?.lang) selLast.lang = e.idioma.value;
       else selLang = e.idioma.value;
-      if (selLast) translateSelection(selLast);
+      again();
     });
     e.copiar.lastChild.textContent = aitT('selCopy');
     e.oir.lastChild.textContent = aitT('selListen');
@@ -1544,6 +1625,7 @@
     e.tarjeta.addEventListener('toggle', (ev) => {
       if (ev.newState !== 'closed') return;
       speechSynthesis.cancel();
+      selDownload = null; // cerrada: la descarga no la vuelve a abrir
       // Desde un campo, el foco vuelve a él, salvo que el usuario haya hecho clic en otro control.
       if (selLast?.field && [selHost, document.body].includes(document.activeElement)) selLast.el.focus();
     });
@@ -1574,7 +1656,7 @@
       speechSynthesis.speak(u);
     });
     // La lista de voces llega después de la primera consulta.
-    speechSynthesis.addEventListener('voiceschanged', () => { if (!e.acciones.hidden) e.oir.hidden = !canSpeak(); });
+    speechSynthesis.addEventListener('voiceschanged', () => { if (!e.copiar.hidden) e.oir.hidden = !canSpeak(); });
     speechSynthesis.getVoices();
     document.documentElement.appendChild(selHost);
     return selEls;
@@ -1603,7 +1685,7 @@
   // Lo seleccionado en un campo donde se escribe: se traduce al idioma de la página y se puede reemplazar.
   function pickField() {
     const lang = document.documentElement.lang;
-    const target = lang ? aitUiTarget(lang) : '';
+    const target = lang ? aitUiTarget(lang, '') : ''; // fuera de la lista, el idioma elegido
     let f = document.activeElement;
     while (f?.shadowRoot?.activeElement) f = f.shadowRoot.activeElement;
     // Nunca una contraseña: solo textarea y campos de texto o búsqueda.
@@ -1624,10 +1706,13 @@
     const f = pick?.field;
     if (!f) return;
     const el = pick.el;
-    if ((f.range ? f.range.toString() : el.value.slice(f.start, f.end)) !== f.orig) {
+    const locked = f.range ? !el.isContentEditable : el.readOnly || el.disabled;
+    if (locked || !el.isConnected || (f.range ? f.range.toString() : el.value.slice(f.start, f.end)) !== f.orig) {
       selEls.aviso.textContent = aitT('selReplaceStale');
       return;
     }
+    // El rango incluye los espacios de los bordes, que no se tradujeron.
+    if (f.range) text = `${/^\s/.test(f.orig) ? ' ' : ''}${text}${/\s$/.test(f.orig) ? ' ' : ''}`;
     selEls.tarjeta.hidePopover();
     el.focus();
     if (f.range) getSelection().setBaseAndExtent(f.range.startContainer, f.range.startOffset, f.range.endContainer, f.range.endOffset);
@@ -1733,12 +1818,22 @@
     parent.append(str.slice(last));
   }
 
-  // Debajo de la selección; arriba si no entra.
+  // Debajo de la selección; arriba si no entra; dentro de la pantalla aunque la selección termine afuera.
   function placeNear(box, rect) {
     const top = rect.bottom + 8 + box.offsetHeight > innerHeight - 8 ? rect.top - box.offsetHeight - 8 : rect.bottom + 8;
-    box.style.top = `${Math.max(8, top)}px`;
+    box.style.top = `${Math.max(8, Math.min(top, innerHeight - box.offsetHeight - 8))}px`;
     box.style.left = `${Math.max(8, Math.min(rect.left, innerWidth - box.offsetWidth - 8))}px`;
   }
+
+  function selError(err) {
+    const msg = err?.message || String(err);
+    const secs = /^RATE_LIMIT:(\d+)/.exec(msg)?.[1];
+    return secs !== undefined ? aitT('selRateLimit', Math.max(5, Number(secs) || 15)) : msg;
+  }
+
+  // Texto que ya tradujimos en la página: está en el idioma de destino, no en el que declara la página.
+  const isOurs = (el) => mode === 'translated' && (el.closest('.ait-bilingue')
+    || (!settings.bilingual && segments.some((s) => s.kind === 'text' && s.applied && s.undo && !s.stale && s.host.contains(el))));
 
   function hideSelButton() {
     if (selEls) selEls.boton.hidden = true;
@@ -1748,13 +1843,14 @@
     const e = ensureSel();
     const seq = ++selSeq;
     hideSelButton();
-    const lang = document.documentElement.lang || '';
+    const lang = (!pick.field && isOurs(pick.el) && aitLangCode(pageTarget)) || document.documentElement.lang || '';
     let from = aitT('pageLang');
     try { from = new Intl.DisplayNames([AIT_UI_LANG], { type: 'language' }).of(lang) || from; } catch { /* sin lang */ }
     // En un campo, el origen es lo que escribe el usuario, no el idioma de la página.
     const auto = aitT('srcAuto');
     if (pick.field) from = auto;
     selLast = pick;
+    selPageLang = lang;
     // Elegir el origen solo sirve con el Traductor de Chrome: la IA lo reconoce sola.
     const pickSrc = aitProviderType(settings) === 'chrome';
     e.par.hidden = pickSrc;
@@ -1780,6 +1876,7 @@
     e.tipo.hidden = true;
     e.significados.hidden = true;
     e.acciones.hidden = true;
+    e.copiar.hidden = false;
     e.cambiar.hidden = !pick.field;
     e.bajar.hidden = true;
     e.comparar.hidden = true;
@@ -1834,10 +1931,11 @@
       }
     } catch (err) {
       if (seq !== selSeq) return;
-      const msg = err?.message || String(err);
-      const secs = /^RATE_LIMIT:(\d+)/.exec(msg)?.[1];
       e.traduccion.className = 'tarjeta__traduccion tarjeta__traduccion--error';
-      e.traduccion.textContent = secs !== undefined ? aitT('selRateLimit', Math.max(5, Number(secs) || 15)) : msg;
+      e.traduccion.textContent = selError(err);
+      // Sin traducción solo queda corregir el texto.
+      for (const b of [e.copiar, e.oir, e.cambiar]) b.hidden = true;
+      e.acciones.hidden = false;
       if (err?.download) {
         const code = err.download.split('>')[1];
         let name = code;
@@ -1898,7 +1996,7 @@
       const res = await chrome.runtime.sendMessage({
         type: 'translate',
         items: todo.map((b, i) => ({ id: i, h: b.hint, t: b.src })),
-        page: { url: location.href.split('#')[0], title: document.title, lang: document.documentElement.lang || '' },
+        page: { url: location.href.split('#')[0], title: document.title, lang: selPageLang },
         targetLang: selTarget(),
         sourceLang: selSrc,
         compare: id,
@@ -1916,7 +2014,7 @@
     } catch (err) {
       if (seq !== selSeq) return;
       e.otra.className = 'tarjeta__traduccion tarjeta__otra tarjeta__traduccion--error';
-      e.otra.textContent = err?.message || String(err);
+      e.otra.textContent = selError(err);
     }
     placeNear(e.tarjeta, pick.rect);
   }
@@ -1961,7 +2059,7 @@
     // Escribiendo en un campo, la tecla es del campo.
     let f = document.activeElement;
     while (f?.shadowRoot?.activeElement) f = f.shadowRoot.activeElement;
-    if (f?.isContentEditable || f?.matches?.('input, textarea, select')) return;
+    if (f === selHost || f?.isContentEditable || f?.matches?.('input, textarea, select')) return;
     const block = blockAt(hoverEl);
     if (block) init().then(() => translateBlock(block));
   }, true);
@@ -1988,6 +2086,9 @@
   const init = () => (ready ??= chrome.runtime.sendMessage({ type: 'contentSettings' }).then(async (s) => {
     settings = { ...AIT_DEFAULTS, ...s };
     await aitLoadUi(s.uiEnglish);
+  }).catch((e) => {
+    ready = null; // el service worker se cortó: el próximo pedido lo intenta de nuevo
+    throw e;
   }));
 
   // En un iframe (la descripción de eBay) solo va la selección: la página la traduce y la cuenta el frame principal.
@@ -2010,7 +2111,13 @@
         case 'toggle': badgeHidden = false; toggle(); break;
         case 'translate': badgeHidden = false; translatePage(); break;
         case 'original': showOriginal(); break;
-        case 'restart': stopAll(); badgeHidden = false; translatePage(); break;
+        case 'restart':
+          // El popup lo manda apenas guarda: el aviso con los ajustes nuevos puede llegar después.
+          if (msg.targetLang) settings.targetLang = msg.targetLang;
+          stopAll();
+          badgeHidden = false;
+          translatePage();
+          break;
         case 'stop': stopAll(); break;
         case 'source':
           srcLang = AIT_LANGUAGES.includes(msg.lang) ? msg.lang : '';
@@ -2068,7 +2175,7 @@
   }
 
   (async () => {
-    await init();
+    await init().catch(() => new Promise((r) => setTimeout(r, 1000)).then(init));
     if (inFrame) return;
     const host = location.hostname;
     if (aitHostMatches(settings.alwaysSites, host) && !aitHostMatches(settings.neverSites, host) && !pageLangMatchesTarget()) {

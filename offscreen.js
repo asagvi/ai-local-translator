@@ -74,23 +74,48 @@ async function translateOne(tr, text) {
   return label ? out.replace(/<x0\s*\/?>\s*/g, '') : out;
 }
 
+// Un Translator por par: {tr}, o {availability} si el par no está listo.
+async function translatorFor(src, dst) {
+  const key = `${src}>${dst}`;
+  if (!translators.has(key)) {
+    const availability = await aitTranslatorAvailability(src, dst);
+    if (availability !== 'available') return { availability, pair: key };
+    const p = Translator.create({ sourceLanguage: src, targetLanguage: dst });
+    p.catch(() => translators.delete(key));
+    translators.set(key, p);
+  }
+  return { tr: await translators.get(key) };
+}
+
+const plainText = (t) => t.replace(/<\/?[gx]\d+\s*\/?>/g, ' ');
+
+// Idioma de un texto dentro de un lote (un párrafo en inglés en una página en español). Uno corto se detecta mal: sigue
+// al lote. langs trae lo que dio chrome.i18n, que acá no existe.
+async function langInBatch(text, guess, batchLang) {
+  const plain = plainText(text).trim();
+  return plain.length < 40 ? batchLang : detectLang(plain, guess || batchLang);
+}
+
 // texts null = el par de idiomas no está listo (availability dice por qué) o falló: el service worker usa Gemini Nano.
-async function chromeTranslate({ texts, pageLang, outLang, srcLang }) {
+async function chromeTranslate({ texts, pageLang, outLang, srcLang, langs = [] }) {
   if (typeof Translator === 'undefined') return { texts: null, availability: 'missing' };
   // El lang del HTML suele estar mal; manda el texto real, salvo que el usuario haya elegido el idioma.
-  const src = srcLang || await detectLang(texts.join('\n'), pageLang || 'en');
-  if (src === outLang) return { texts };
-  const key = `${src}>${outLang}`;
+  const src = srcLang || await detectLang(plainText(texts.join('\n')), pageLang || 'en');
   try {
-    if (!translators.has(key)) {
-      const availability = await aitTranslatorAvailability(src, outLang);
-      if (availability !== 'available') return { texts: null, availability, pair: key };
-      const p = Translator.create({ sourceLanguage: src, targetLanguage: outLang });
-      p.catch(() => translators.delete(key));
-      translators.set(key, p);
-    }
-    const tr = await translators.get(key);
-    return { texts: await Promise.all(texts.map((t) => translateOne(tr, t))) };
+    const base = src === outLang ? { tr: null } : await translatorFor(src, outLang);
+    if (base.availability) return { texts: null, ...base };
+    let need = {};
+    const out = await Promise.all(texts.map(async (t, i) => {
+      const lang = srcLang || texts.length < 2 ? src : await langInBatch(t, langs[i], src);
+      if (lang === outLang) return t;
+      const own = lang === src ? base : await translatorFor(lang, outLang).catch(() => base);
+      // Si ese otro par no está descargado, el texto va con el del lote; si el lote ya está en el idioma de destino, el
+      // texto vuelve null y sigue por el respaldo, que avisa qué falta bajar.
+      if (!own.tr && !base.tr && ['downloadable', 'downloading'].includes(own.availability)) { need = own; return null; }
+      const tr = own.tr || base.tr;
+      return tr ? translateOne(tr, t) : t;
+    }));
+    return { texts: out, availability: need.availability, pair: need.pair };
   } catch (e) {
     console.warn('[Traductor IA] Translator API:', e);
     return { texts: null };

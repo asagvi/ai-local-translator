@@ -16,11 +16,24 @@ const chrome = { storage: {
     set: async (o) => { session = JSON.parse(JSON.stringify(o.keys)); },
   },
 } };
-const ctx = { chrome };
-vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'settings.js'), 'utf8') + ';this.f={aitGetSettings,aitSaveSettings,aitApiSettings,aitProviderType}', ctx);
+// Como navigator.locks: de a uno por nombre.
+let turn = Promise.resolve();
+const locks = { request: (_name, fn) => { const job = turn.then(fn); turn = job.catch(() => {}); return job; } };
+const ctx = { chrome, URL, navigator: { locks } };
+vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'settings.js'), 'utf8') + ';this.f={aitGetSettings,aitSaveSettings,aitApiSettings,aitProviderType,aitHost,aitHostMatches,aitServerUrl}', ctx);
 const { aitGetSettings, aitSaveSettings, aitApiSettings, aitProviderType } = ctx.f;
 
+// Un sitio se escribe como se copia de la barra de direcciones.
+const { aitHost, aitHostMatches, aitServerUrl } = ctx.f;
+for (const [t, h] of [['https://Example.COM/news', 'example.com'], ['localhost:3000', 'localhost'], [' wikipedia.org ', 'wikipedia.org'], ['', '']]) assert.strictEqual(aitHost(t), h, t);
+assert.ok(aitHostMatches(['Example.com:8080'], 'www.example.com') && !aitHostMatches(['', 'example.com'], 'notexample.com'));
+for (const [t, u] of [['127.0.0.1:1234/v1', 'http://127.0.0.1:1234/v1'], ['localhost:11434', 'http://localhost:11434'], ['nas.local/v1', 'http://nas.local/v1'], ['api.ejemplo.com/v1', 'https://api.ejemplo.com/v1'], ['http://x.com', 'http://x.com'], ['', '']]) assert.strictEqual(aitServerUrl(t), u, t);
+
 (async () => {
+  // Dos cambios a la vez: se guardan los dos.
+  await Promise.all([aitSaveSettings({ bilingual: true }), aitSaveSettings({ articleOnly: true }), aitSaveSettings((c) => ({ alwaysSites: [...c.alwaysSites, 'a.com'] }))]);
+  assert.ok(stored.bilingual && stored.articleOnly && stored.alwaysSites[0] === 'a.com');
+
   // Config de antes: un solo apiKey/baseUrl/model, que es del servicio elegido.
   stored = { provider: 'openrouter', apiKey: 'or-key', baseUrl: 'https://openrouter.ai/api/v1', model: 'x/y:free' };
   let s = await aitGetSettings();

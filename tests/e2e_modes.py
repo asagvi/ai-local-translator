@@ -8,7 +8,7 @@ ROOT = os.path.dirname(HERE)
 if mode == 'nano':
     # Copia de la extensión con un LanguageModel falso (headless no tiene GPU para el Nano real).
     EXT = os.path.join(tempfile.mkdtemp(), 'ext_nano')
-    shutil.copytree(ROOT, EXT, ignore=shutil.ignore_patterns('tests'))
+    shutil.copytree(ROOT, EXT, ignore=shutil.ignore_patterns('tests', '.*'))
     fake = open(os.path.join(HERE, 'fake.js')).read()
     nano = open(os.path.join(EXT, 'nano.js')).read()
     open(os.path.join(EXT, 'nano.js'), 'w').write(fake + nano)

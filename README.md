@@ -57,7 +57,7 @@ Además puedes añadir selectores propios en Opciones, globales o por dominio:
 | Traductor de Chrome + Google Gemini | — | Gemini solo arregla lo roto |
 | Anthropic | `https://api.anthropic.com` | El modelo se elige solo (Haiku) |
 | OpenAI | `https://api.openai.com/v1` | El modelo se elige solo (el "mini") |
-| Gemini | `https://generativelanguage.googleapis.com/v1beta` | El modelo se elige solo (el Flash-Lite estable más nuevo) |
+| Gemini | `https://generativelanguage.googleapis.com/v1beta` | El modelo se elige solo (el Flash-Lite más nuevo, y cambia solo cuando Google lo actualiza) |
 | OpenRouter | `https://openrouter.ai/api/v1` | Elige el modelo en la lista; filtros "Solo gratis" y "Para traducir" |
 | LM Studio | `http://localhost:1234/v1` (sin `/v1` también sirve) | Developer → Local Server, arrancar el servidor |
 | Ollama | `http://localhost:11434/v1` (sin `/v1` también sirve) | Necesita permiso para la extensión: ver abajo |

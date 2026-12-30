@@ -164,6 +164,9 @@
   "badgeRateLimit": {
     "message": "Límite de la API: sigo en $1 s ($2 de $3)"
   },
+  "badgeBusy": {
+    "message": "Servicio saturado: sigo en $1 s ($2 de $3)"
+  },
   "analyzing": {
     "message": "Leyendo de qué trata la página…"
   },

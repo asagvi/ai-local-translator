@@ -67,6 +67,9 @@
   let lastSoftError = '';
   let pausedUntil = 0;
   let pauseTicker = null;
+  const BUSY_WAITS = [5, 10, 20, 40]; // segundos entre intentos con el servicio saturado
+  let busyTries = 0;
+  let pausedBusy = false; // la pausa es por servicio saturado, no por el límite de la API
 
   let dispCache = new WeakMap();
   let protCache = new WeakMap();
@@ -78,8 +81,27 @@
   let attrKnown = new WeakMap(); // elemento -> {attr: valor esperado}
   let changesOf = new WeakMap(); // host -> {n, at}: cambios seguidos de su texto
   let scanAt = 0;
+  let shut = false;
   const pageMemo = new Map(); // texto fuente -> traducción validada
   const hostSegs = new Map(); // elemento observado -> segmentos pendientes
+
+  // Al actualizar la extensión, las pestañas abiertas se quedan con este código desconectado: todo chrome.* falla y no
+  // hay evento que avise. Se apaga al primer uso; lo ya traducido queda como está.
+  function gone() {
+    if (chrome.runtime?.id) return false;
+    if (!shut) {
+      shut = true;
+      epoch++;
+      selSeq++;
+      stopObserving();
+      io.disconnect();
+      clearInterval(pauseTicker);
+      clearInterval(keepAlive);
+      removeBadge();
+      selHost?.remove();
+    }
+    return true;
+  }
 
   /* ---------------------------------------------------------------- */
   /* Clasificación de elementos                                       */
@@ -553,6 +575,7 @@
 
   function flushQueue() {
     flushTimer = null;
+    if (gone()) return;
     if (mode !== 'translated' || fatalError) { updateBadge(); return; }
     if (Date.now() < pausedUntil) { scheduleFlush(pausedUntil - Date.now() + 50); return; }
     const type = aitProviderType(settings);
@@ -593,6 +616,7 @@
     if (keepAlive) return;
     // Mantiene vivo el service worker mientras hay peticiones largas en curso.
     keepAlive = setInterval(() => {
+      if (gone()) return;
       if (inflight + fallbacks > 0) chrome.runtime.sendMessage({ type: 'ping' }).catch(() => {});
       else { clearInterval(keepAlive); keepAlive = null; }
     }, 20000);
@@ -631,7 +655,8 @@
         retry: noCache,
       });
       if (mine !== epoch) return;
-      if (!res?.ok) throw Object.assign(new Error(res?.error || aitT('errNoReply')), { fatal: res?.fatal });
+      if (!res?.ok) throw Object.assign(new Error(res?.error || aitT('errNoReply')), { fatal: res?.fatal, busy: res?.busy });
+      busyTries = 0;
       const retry = [];
       for (const it of items) {
         const tr = res.results[it.id];
@@ -655,8 +680,9 @@
       if (settings.provider === 'hybrid' && again.length) later(() => sendBatch(again, true));
       else for (const s of again) later(() => sendBatch([s], true));
     } catch (e) {
-      if (mine !== epoch) return;
+      if (gone() || mine !== epoch) return;
       const msg = e?.message || String(e);
+      const paused = Date.now() < pausedUntil;
       if (msg === 'TRUNCATED' && batch.length > 1) {
         const half = Math.ceil(batch.length / 2);
         batch.forEach((s) => { s.state = 'queued'; });
@@ -664,15 +690,19 @@
           sendBatch(batch.slice(0, half), noCache);
           sendBatch(batch.slice(half), noCache);
         });
-      } else if (msg.startsWith('RATE_LIMIT')) {
-        // Límite de la capa gratis: esperar lo que pide la API y seguir, sin gastar reintentos.
-        const secs = Math.max(5, Number(msg.split(':')[1]) || 15);
-        pausedUntil = Date.now() + secs * 1000;
+      } else if (msg.startsWith('RATE_LIMIT') || (e?.busy && (paused || busyTries < BUSY_WAITS.length))) {
+        // Límite de la capa gratis: esperar lo que pide la API y seguir, sin gastar reintentos. Servicio saturado: cada
+        // vez más; los lotes que caen juntos cuentan como una sola espera.
+        if (!e.busy || !paused) {
+          const secs = e.busy ? BUSY_WAITS[busyTries++] : Math.max(5, Number(msg.split(':')[1]) || 15);
+          pausedUntil = Date.now() + secs * 1000;
+          pausedBusy = !!e.busy;
+        }
         batch.forEach((s) => { s.state = 'queued'; });
         queue.unshift(...batch);
         clearTimeout(flushTimer);
         flushTimer = null;
-        scheduleFlush(secs * 1000 + 50);
+        scheduleFlush(pausedUntil - Date.now() + 50);
         tickPause();
       } else if (e?.fatal) {
         fatalError = msg;
@@ -683,7 +713,7 @@
         const wait = /429/.test(msg) ? 8000 : 1500;
         for (const s of batch) {
           s.attempts++;
-          if (s.attempts <= 2) { s.state = 'queued'; queue.unshift(s); } else s.state = 'error';
+          if (s.attempts <= 2 && !e?.busy) { s.state = 'queued'; queue.unshift(s); } else s.state = 'error';
         }
         if (!/429/.test(msg)) console.warn('[Traductor IA]', msg);
         clearTimeout(flushTimer);
@@ -1058,7 +1088,7 @@
   let rescanTimer = null;
 
   const mo = new MutationObserver((records) => {
-    if (mode !== 'translated') return;
+    if (gone() || mode !== 'translated') return;
     for (const r of records) {
       if (r.type === 'characterData') {
         const n = r.target;
@@ -1080,6 +1110,7 @@
 
   function processRescan() {
     rescanTimer = null;
+    if (gone()) return;
     if (mode !== 'translated') { pendingRoots.clear(); return; }
     // Profile nuevo si cambió la URL (SPA).
     if (settings.contextFirst && profileKey !== location.href.split('#')[0]) {
@@ -1196,6 +1227,7 @@
     pageTarget = settings.targetLang;
     fatalError = '';
     lastSoftError = '';
+    busyTries = 0;
     loadUserSkip();
     resetCaches();
     try { bodyMono = MONO_RE.test((getComputedStyle(document.body).fontFamily || '').split(',')[0]); } catch { bodyMono = false; }
@@ -1203,7 +1235,7 @@
   }
 
   function translatePage() {
-    if (!document.body) return;
+    if (!document.body || gone()) return;
     if (mode === 'translated' && !partial) return;
     // Cambió el idioma en los ajustes desde que se tradujo: se empieza de nuevo con el actual.
     if (mode !== 'off' && pageTarget !== settings.targetLang) stopAll();
@@ -1301,6 +1333,7 @@
   }
 
   function notifyState() {
+    if (gone()) return;
     chrome.runtime.sendMessage({ type: 'state', mode }).catch(() => {});
   }
 
@@ -1382,6 +1415,7 @@
 
   let idleTimer = null;
   function updateBadge() {
+    if (gone()) return;
     if (!badgeEls && mode !== 'off') ensureBadge();
     if (!badgeEls) return;
     const { done, pending, errors } = stats();
@@ -1400,7 +1434,7 @@
       b.tg.textContent = aitT('showOriginal');
     } else if (Date.now() < pausedUntil) {
       b.dot.classList.add('busy');
-      b.msg.textContent = aitT('badgeRateLimit', Math.ceil((pausedUntil - Date.now()) / 1000), done, done + pending);
+      b.msg.textContent = aitT(pausedBusy ? 'badgeBusy' : 'badgeRateLimit', Math.ceil((pausedUntil - Date.now()) / 1000), done, done + pending);
       b.tg.textContent = aitT('showOriginal');
     } else if (analyzing || starting) {
       b.dot.classList.add('busy');
@@ -1571,6 +1605,7 @@
       const draft = e.editar.hidden ? '' : e.texto.value.trim();
       translateSelection(draft && draft !== selLast.text ? { ...selLast, text: draft, range: null } : selLast);
     };
+    for (const type of ['click', 'change', 'submit']) root.addEventListener(type, (ev) => { if (gone()) { ev.preventDefault(); ev.stopPropagation(); } }, true);
     e.boton.setAttribute('aria-label', aitT('menuSelection'));
     e.boton.title = aitT('menuSelection');
     e.tarjeta.setAttribute('aria-label', aitT('translation'));
@@ -1826,6 +1861,7 @@
   }
 
   function selError(err) {
+    if (gone()) return '';
     const msg = err?.message || String(err);
     const secs = /^RATE_LIMIT:(\d+)/.exec(msg)?.[1];
     return secs !== undefined ? aitT('selRateLimit', Math.max(5, Number(secs) || 15)) : msg;
@@ -2027,7 +2063,7 @@
   }
 
   document.addEventListener('mouseup', (ev) => {
-    if (ev.button !== 0 || ev.target === selHost || !settings?.selectionButton) return;
+    if (ev.button !== 0 || [selHost, badgeHost].includes(ev.target) || !settings?.selectionButton || gone()) return;
     // La selección termina de armarse después del mouseup.
     setTimeout(() => {
       selPicked = pickSelection(false);
@@ -2055,7 +2091,7 @@
   addEventListener('keyup', (ev) => {
     const tapped = tapKey && ev.key === tapKey;
     tapKey = '';
-    if (!tapped || inFrame || !hoverEl?.isConnected) return;
+    if (!tapped || inFrame || !hoverEl?.isConnected || gone()) return;
     // Escribiendo en un campo, la tecla es del campo.
     let f = document.activeElement;
     while (f?.shadowRoot?.activeElement) f = f.shadowRoot.activeElement;

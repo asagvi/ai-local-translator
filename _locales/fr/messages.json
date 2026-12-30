@@ -164,6 +164,9 @@
   "badgeRateLimit": {
     "message": "Limite de l’API : reprise dans $1 s ($2 sur $3)"
   },
+  "badgeBusy": {
+    "message": "Service saturé : reprise dans $1 s ($2 sur $3)"
+  },
   "analyzing": {
     "message": "Lecture du sujet de la page…"
   },

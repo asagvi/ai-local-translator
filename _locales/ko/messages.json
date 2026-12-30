@@ -164,6 +164,9 @@
   "badgeRateLimit": {
     "message": "API 한도: $1초 후 계속($2 / $3)"
   },
+  "badgeBusy": {
+    "message": "서비스 과부하: $1초 후 계속($2 / $3)"
+  },
   "analyzing": {
     "message": "페이지 내용을 파악하는 중…"
   },

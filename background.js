@@ -101,7 +101,8 @@ function httpError(status, raw, retryHeader) {
   // Google responde 400 a una key mal copiada.
   if (status === 401 || status === 403 || /API.?key.?(not valid|invalid)/i.test(msg)) return aitFatal(aitT('errKey', status, msg));
   if (status === 404) return Object.assign(aitFatal(aitT('err404', msg)), { notFound: true });
-  return new Error(`Error ${status}: ${msg}`);
+  // Servicio saturado o caído un momento (529: Anthropic): quien llama espera y sigue.
+  return Object.assign(new Error(`Error ${status}: ${msg}`), { busy: [502, 503, 504, 529].includes(status) });
 }
 
 /* ---------------- Gemini Nano (en el dispositivo) ---------------- */
@@ -518,7 +519,7 @@ async function handleProfile(msg) {
   return { ok: true, profile };
 }
 
-// Las correcciones de "Traductor de Chrome + Google Gemini" van de a una y, si la API pide una pausa (capa gratis), esperan y
+// Las correcciones de "Traductor de Chrome + Google Gemini" van de a una y, si la API pide una pausa (capa gratis) o está saturada, esperan y
 // se repiten una vez.
 let fixChain = Promise.resolve();
 function fixInTurn(call) {
@@ -527,7 +528,7 @@ function fixInTurn(call) {
       return await call();
     } catch (e) {
       const secs = /^RATE_LIMIT:(\d+)/.exec(e.message)?.[1];
-      if (secs === undefined) throw e;
+      if (secs === undefined && !e.busy) throw e;
       await new Promise((r) => setTimeout(r, Math.min(60, Math.max(5, Number(secs) || 15)) * 1000));
       return call();
     }
@@ -956,6 +957,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   };
   run()
     .then(sendResponse)
-    .catch((e) => sendResponse({ ok: false, error: e?.message || String(e), fatal: Boolean(e?.fatal), download: e?.download }));
+    .catch((e) => sendResponse({ ok: false, error: e?.message || String(e), fatal: Boolean(e?.fatal), busy: Boolean(e?.busy), download: e?.download }));
   return true;
 });

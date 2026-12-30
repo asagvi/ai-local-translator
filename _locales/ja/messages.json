@@ -164,6 +164,9 @@
   "badgeRateLimit": {
     "message": "API の上限: $1 秒後に再開（$2 / $3）"
   },
+  "badgeBusy": {
+    "message": "サービスが混雑中: $1 秒後に再開（$2 / $3）"
+  },
   "analyzing": {
     "message": "ページの内容を読み取っています…"
   },

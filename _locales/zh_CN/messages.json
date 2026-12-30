@@ -164,6 +164,9 @@
   "badgeRateLimit": {
     "message": "API 限额：$1 秒后继续（$2 / $3）"
   },
+  "badgeBusy": {
+    "message": "服务繁忙：$1 秒后继续（$2 / $3）"
+  },
   "analyzing": {
     "message": "正在了解页面内容…"
   },

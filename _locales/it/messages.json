@@ -164,6 +164,9 @@
   "badgeRateLimit": {
     "message": "Limite dell'API: riprendo tra $1 s ($2 di $3)"
   },
+  "badgeBusy": {
+    "message": "Servizio sovraccarico: riprendo tra $1 s ($2 di $3)"
+  },
   "analyzing": {
     "message": "Sto leggendo di cosa parla la pagina…"
   },
